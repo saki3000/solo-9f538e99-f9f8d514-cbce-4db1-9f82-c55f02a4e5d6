@@ -126,6 +126,31 @@
   </section>
 
   <section class="card span12">
+    <h2>4. 原始阶段停签演练（签名服务维护）</h2>
+    <p class="small muted">在原始阶段，用预先签好的若干份 RRSIG 覆盖整个维护窗口。窗口内权威端只回放预签报文，不做在线签名，也不能换钥或重置。客户端每次回源的有效 TTL 取 min(收到 TTL, 签名剩余)，必须落在 [最低缓存 TTL, 原 TTL] 之间。</p>
+    <div class="row3">
+      <div><label>停签秒数</label><input id="stop_seconds" type="number" min="1" value="45"></div>
+      <div><label>单份 RRSIG 最长有效期（秒）</label><input id="max_sig_lifetime" type="number" min="1" value="20"></div>
+      <div><label>预签份数上限</label><input id="presigned_limit" type="number" min="1" value="4"></div>
+    </div>
+    <div class="row">
+      <div><label>最低缓存 TTL（秒）</label><input id="min_cache_ttl" type="number" min="0" value="5"></div>
+      <div><label>停签窗口状态</label><input id="stop-status" type="text" readonly value="未开始"></div>
+    </div>
+    <div class="actions">
+      <button id="btn-stop-check">只校验停签预算</button>
+      <button id="btn-stop-start" class="primary">校验并开始停签</button>
+      <button id="btn-stop-end" class="warn">结束停签窗口</button>
+    </div>
+    <div id="stop-verdict"></div>
+    <div id="stop-summary" class="small"></div>
+    <table style="margin-top:10px">
+      <thead><tr><th>#</th><th>服务区间（演练秒）</th><th>签名有效期</th><th>RRSIG 剩余下限</th><th>DNSKEY/A 报文</th><th>用量</th></tr></thead>
+      <tbody id="stop-copies"></tbody>
+    </table>
+  </section>
+
+  <section class="card span12">
     <h2>各步发布时间与完整应答大小</h2>
     <table>
       <thead><tr><th>阶段</th><th>安全最早时刻</th><th>权威端首次生效时刻</th><th>DNSKEY 应答</th><th>A+RRSIG 应答</th><th>状态/说明</th></tr></thead>
@@ -233,6 +258,34 @@ function renderSteps(){
     </tr>`;
   }).join("");
 }
+function stopParams(){
+  return {
+    stop_seconds: Number($("stop_seconds").value),
+    max_sig_lifetime: Number($("max_sig_lifetime").value),
+    presigned_limit: Number($("presigned_limit").value),
+    min_cache_ttl: Number($("min_cache_ttl").value)
+  };
+}
+function renderStop(){
+  const auth = liveAuth || view?.last_auth;
+  const stop = auth?.stop || null;
+  const body = $("stop-copies");
+  if (stop) {
+    const now = Number(auth?.now ?? 0);
+    $("stop-status").value = `${stop.status} · 窗口 ${stop.t0} → ${stop.window_end} · 已用 ${stop.copies_used}/${stop.copies_total} 份 · 剩余 ${stop.copies_remaining} 份`;
+    body.innerHTML = (stop.copies||[]).map(c => `<tr>
+      <td>${c.index+1}</td>
+      <td class="mono">${c.serve_start} – ${c.serve_end}</td>
+      <td class="mono">${c.validity}s</td>
+      <td class="mono">${c.expiration - c.serve_end}s</td>
+      <td class="mono">${c.dnskey_size}B / ${c.a_size}B</td>
+      <td>${c.active?pill("服务中","info"):c.used?pill("已用","ok"):pill("未用","")}</td>
+    </tr>`).join("");
+  } else {
+    $("stop-status").value = "未开始";
+    body.innerHTML = '<tr><td colspan="6" class="muted">尚无预签副本</td></tr>';
+  }
+}
 function renderState(){
   if (!view && !liveAuth) return;
   const auth = liveAuth || view?.last_auth;
@@ -254,6 +307,7 @@ function renderState(){
     else v.innerHTML = "";
   }
   renderSteps();
+  renderStop();
   const ledger = (view?.ledger || []).slice().reverse();
   $("ledger").innerHTML = ledger.map(e => `<div class="e"><span class="muted">${new Date(e.real_time*1000).toLocaleTimeString()}</span> <b>[${esc(e.kind)}]</b> ${esc(e.message)}${e.target?` target=${esc(e.target)}`:""}</div>`).join("") || '<span class="muted">暂无账本</span>';
 }
@@ -276,6 +330,8 @@ function renderProbe(r){
     <tr><th>DNSKEY 来源/剩余</th><td>${pill(r.sources.dnskey, r.sources.dnskey==="cache"?"info":"ok")} ${r.cache.dnskey.remaining}s / TTL ${r.cache.dnskey.ttl}s</td>
         <th>A 来源/剩余</th><td>${pill(r.sources.a, r.sources.a==="cache"?"info":"ok")} ${r.cache.a.remaining}s / TTL ${r.cache.a.ttl}s</td></tr>
     <tr><th>报文大小</th><td colspan=3>DNSKEY ${r.wire_sizes.dnskey}B，A ${r.wire_sizes.a}B；限额 ${r.udp_cap}B → ${r.size_ok?pill("限额内","ok"):pill("超限","bad")}</td></tr>
+    <tr><th>有效 TTL</th><td colspan=3>DNSKEY ${r.cache.dnskey.effective_ttl}s（收到 ${r.cache.dnskey.ttl}s / 签名剩余 ${r.cache.dnskey.sig_remaining ?? "—"}s），A ${r.cache.a.effective_ttl}s（收到 ${r.cache.a.ttl}s / 签名剩余 ${r.cache.a.sig_remaining ?? "—"}s）</td></tr>
+    ${r.stopsign?.active ? `<tr><th>停签 TTL 校验</th><td colspan=3>${r.stopsign.ok?pill("均 ≥ 下限且 ≤ 原 TTL","ok"):pill("越界","bad")}：${(r.stopsign.items||[]).map(i=>`${i.kind} ${i.effective_ttl}s∈[${i.min},${i.max}]`).join("；")}</td></tr>` : ""}
     <tr><th>A 记录</th><td colspan=3>${r.verification.address_count} 条：${(r.verification.addresses||[]).join(", ")}</td></tr>
   </tbody></table>`;
   checks.innerHTML = (r.verification?.checks||[]).map(c =>
@@ -323,6 +379,24 @@ $("btn-abort").onclick = async () => {
 $("btn-reset").onclick = async () => {
   if (!confirm("重置权威阶段、管理账本和客户端缓存？")) return;
   await api("/api/reset", {}); await refresh();
+};
+$("btn-stop-check").onclick = async () => {
+  const r = await api("/api/stopsign/check", stopParams());
+  verdict($("stop-verdict"), r.feasible, "预算可行：预签副本足以覆盖整个停签窗口，且有效 TTL 下限可达。", (r.errors||[]).join("；"));
+  $("stop-summary").innerHTML = r.feasible
+    ? `至少 ${r.copies_required} 份，每份服务 ≤ ${r.step}s，单份有效期 ${r.copy_validity}s（≤ 最长 ${r.max_sig_lifetime}s），输出有效 TTL ≤ ${r.max_effective_ttl}s；原区 DNSKEY ${r.sizes?.dnskey}B / A ${r.sizes?.a}B。`
+    : (r.reason ? esc(r.reason) : "");
+};
+$("btn-stop-start").onclick = async () => {
+  const r = await api("/api/stopsign/start", stopParams());
+  lastEvaluation = r.evaluation || null;
+  verdict($("stop-verdict"), r.ok, "停签窗口已开始；权威端回放预签报文，不再在线签名。", r.evaluation?.reason || r.error || "开始失败");
+  await refresh();
+};
+$("btn-stop-end").onclick = async () => {
+  const r = await api("/api/stopsign/end", {});
+  verdict($("stop-verdict"), r.ok, "停签窗口已结束，权威端恢复在线签名。", r.error || "结束失败");
+  await refresh();
 };
 document.querySelectorAll("[data-probe]").forEach(b => b.onclick = async () => {
   $("probe-verdict").innerHTML = '<div class="verdict wait">UDP 试查与 Ed25519 验签中…</div>';

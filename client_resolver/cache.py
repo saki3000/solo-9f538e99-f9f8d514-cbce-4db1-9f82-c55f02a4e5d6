@@ -17,6 +17,9 @@ class ClientCache:
         self.data: dict[str, Any] = load_json(self.path, {"dnskey": None, "a": None})
         self.data.setdefault("dnskey", None)
         self.data.setdefault("a", None)
+        # Per-kind origin (fetch) TTLs recorded by the last UDP fetch, kept
+        # across restarts so a stop-window audit still sees what was received.
+        self.data.setdefault("origins", {})
 
     def get(self, kind: str) -> dict[str, Any] | None:
         with self.lock:
@@ -28,12 +31,22 @@ class ClientCache:
             self.data[kind] = entry
             self.save()
 
+    def record_origin(self, kind: str, origin: dict[str, Any]) -> None:
+        """Store the last fetch's received TTL/signature data with the entry."""
+        with self.lock:
+            origins = dict(self.data.get("origins") or {})
+            origins[kind] = origin
+            self.data["origins"] = origins
+            self.save()
+
     def clear(self, kind: str | None = None) -> None:
         with self.lock:
             if kind is None:
-                self.data = {"dnskey": None, "a": None}
+                self.data = {"dnskey": None, "a": None, "origins": {}}
             else:
                 self.data[kind] = None
+                origins = self.data.get("origins") or {}
+                origins.pop(kind, None)
             self.save()
 
     def save(self) -> None:

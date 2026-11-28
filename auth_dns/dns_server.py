@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import socket
 import threading
 from typing import Any
@@ -16,6 +17,7 @@ from shared.config import (
     PHASE_ORIGINAL,
     ZONE,
 )
+from shared.stopsign import copy_for_time, stop_is_active
 from shared.zone_builder import build_phase_bundle
 
 
@@ -100,8 +102,29 @@ class AuthoritativeUdpServer:
             keys=keys,
             sign_time=sign_time,
         )
+        # Every call to build_phase_bundle signs both RRsets online.
+        self.state.sign_calls += 1
         cap = int(plan.get("udp_cap", DEFAULT_UDP_CAP))
         return bundle, s, cap, sign_time
+
+    def _stopsign_wire(self, s: dict[str, Any], qtype: int) -> bytes | None:
+        """Return a stored pre-signed answer during the stop window, else None.
+
+        A hit never builds a bundle, so no online signing occurs.  A miss means
+        the query is outside the modelled zone data and is answered by the
+        normal NODATA path.
+        """
+        stop = s.get("stop")
+        if not stop_is_active(stop, int(s["now"])):
+            return None
+        copy = copy_for_time(stop, int(s["now"]))
+        if copy is None:
+            return None
+        if int(qtype) == dns.rdatatype.DNSKEY:
+            return base64.b64decode(copy["dnskey_wire_b64"])
+        if int(qtype) == dns.rdatatype.A:
+            return base64.b64decode(copy["a_wire_b64"])
+        return None
 
     def handle_datagram(self, data: bytes) -> bytes | None:
         query = dns.message.from_wire(data)
@@ -110,6 +133,30 @@ class AuthoritativeUdpServer:
         question = query.question[0]
         qname = question.name
         qtype = int(question.rdtype)
+
+        with self.state.lock:
+            snapshot = self.state.snapshot()
+        stopsign_active = stop_is_active(snapshot.get("stop"), int(snapshot["now"]))
+        signed_wire = None
+        if qname == ZONE and qtype == dns.rdatatype.DNSKEY:
+            signed_wire = self._stopsign_wire(snapshot, qtype)
+        elif qname == OWNER and qtype == dns.rdatatype.A:
+            signed_wire = self._stopsign_wire(snapshot, qtype)
+        if signed_wire is not None:
+            return signed_wire
+
+        response = dns.message.make_response(query)
+        response.flags |= dns.flags.AA
+        response.opt = None
+        if stopsign_active:
+            # The signing service is under maintenance.  Only the two stored
+            # pre-signed RRsets may be served; answering anything else with a
+            # live-signed bundle would be online signing.  Return NODATA
+            # without building a bundle.
+            qname_matches_zone = qname == ZONE or qname.is_subdomain(ZONE)
+            if not qname_matches_zone:
+                response.set_rcode(dns.rcode.NXDOMAIN)
+            return response.to_wire()
 
         bundle, state_snapshot, cap, _ = self.current_bundle()
         response = dns.message.make_response(query)

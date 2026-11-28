@@ -34,6 +34,15 @@ class Orchestrator:
             data.setdefault("feasible", False)
         return data
 
+    def check_stop_plan(self, params: dict[str, Any]) -> dict[str, Any]:
+        response = self.session.post(
+            f"{self.auth_url}/stopsign/check", json=params, timeout=5.0
+        )
+        data = response.json()
+        if response.status_code >= 400:
+            data.setdefault("feasible", False)
+        return data
+
     def _post(self, path: str, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, bool]:
         try:
             response = self.session.post(f"{self.auth_url}{path}", json=payload, timeout=4.0)
@@ -49,6 +58,16 @@ class Orchestrator:
             return None, f"回执/传输丢失：{type(exc).__name__}: {exc}", True
 
     def submit_rollover(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            auth_before = self.get_auth_state()
+        except Exception as exc:
+            return {"ok": False, "error": f"无法连接权威端：{type(exc).__name__}: {exc}", "view": self.view()}
+        stop = auth_before.get("stop") or {}
+        if stop.get("active"):
+            message = "停签窗口正在生效；窗口结束前不做在线签名，也不能开始换钥或重置。原区保持照旧。"
+            self.state.event("rollover_blocked_by_stopsign", message)
+            return {"ok": False, "error": message, "view": self.view()}
+
         evaluation = self.check_plan(params)
         if not evaluation.get("feasible"):
             errors = evaluation.get("errors") or [evaluation.get("error", "参数不可行")]
@@ -65,6 +84,8 @@ class Orchestrator:
         # cache. This prevents a pre-form query cached under factory TTLs from
         # being mistaken for a TTL used by the rollover schedule. The fixed KSK
         # remains fixed; only the demo ZSKs/phase are reset.
+        # (A stop window would also be cleared by this reset; it is guarded by
+        # the auth-side 409 and translated to an error below.)
         try:
             self.reset_demo()
         except Exception as exc:
@@ -94,6 +115,9 @@ class Orchestrator:
             if auth_plan:
                 self.state.data["adopted_plan"] = auth_plan
                 self.state.data["pending_start"] = None
+            stop = auth.get("stop")
+            if stop is not None:
+                self.state.data["stop_active"] = stop.get("active", False)
             self.state.data["last_error"] = None
             self.state.save()
 
@@ -206,6 +230,56 @@ class Orchestrator:
 
         return {"ok": True, "auth": auth, "assessment": assessment, "view": self.view()}
 
+    def submit_stopsign(self, params: dict[str, Any]) -> dict[str, Any]:
+        evaluation = self.check_stop_plan(params)
+        if not evaluation.get("feasible"):
+            errors = evaluation.get("errors") or [evaluation.get("error", "停签预算不可行")]
+            self.state.event("stopsign_no_solution", "；".join(errors), evaluation=evaluation)
+            return {"ok": False, "evaluation": evaluation, "view": self.view()}
+
+        payload = {
+            "stop_seconds": int(evaluation["stop_seconds"]),
+            "max_sig_lifetime": int(evaluation["max_sig_lifetime"]),
+            "presigned_limit": int(evaluation["presigned_limit"]),
+            "min_cache_ttl": int(evaluation["min_cache_ttl"]),
+        }
+        data, error, _uncertain = self._post("/stopsign/start", payload)
+        if error:
+            self.state.event("stopsign_start_failed", error, response=data)
+            with self.state.lock:
+                self.state.data["last_error"] = error
+                self.state.save()
+            return {
+                "ok": False,
+                "error": error,
+                "evaluation": evaluation,
+                "response": data,
+                "view": self.view(),
+            }
+        self.state.event(
+            "stopsign_started",
+            (
+                f"停签窗口 {evaluation['stop_seconds']}s 开始；"
+                f"{evaluation['copies_required']} 份预签，每份可用 {evaluation['step']}s"
+            ),
+            plan=payload,
+            copies=evaluation.get("copies_required"),
+        )
+        result = self.reconcile()
+        result["evaluation"] = evaluation
+        result["stop"] = data.get("stop") if isinstance(data, dict) else None
+        return result
+
+    def submit_stopsign_end(self) -> dict[str, Any]:
+        data, error, _uncertain = self._post("/stopsign/end", {})
+        if error:
+            self.state.event("stopsign_end_failed", error, response=data)
+            return {"ok": False, "error": error, "response": data, "view": self.view()}
+        self.state.event("stopsign_ended", "停签窗口结束，权威端恢复在线签名")
+        result = self.reconcile()
+        result["stop"] = None
+        return result
+
     def advance_clock(self, seconds: int) -> dict[str, Any]:
         seconds = int(seconds)
         response = self.session.post(
@@ -228,6 +302,9 @@ class Orchestrator:
 
     def reset_demo(self) -> dict[str, Any]:
         response = self.session.post(f"{self.auth_url}/reset", json={}, timeout=3.0)
+        if response.status_code == 409:
+            data = response.json() if response.content else {}
+            raise RuntimeError(data.get("error") or "权威端拒绝重置（停签窗口生效中）")
         response.raise_for_status()
         with self.state.lock:
             keep_started = self.state.data.get("started_real")

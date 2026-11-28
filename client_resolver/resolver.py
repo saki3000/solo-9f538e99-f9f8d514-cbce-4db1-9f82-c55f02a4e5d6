@@ -66,6 +66,32 @@ def all_rdata(message: dns.message.Message, rdtype: int) -> list[Any]:
     return out
 
 
+def rrsig_of(message: dns.message.Message, covered: int) -> Any:
+    """Return the RRSIG rdata covering ``covered`` (or None)."""
+    for rrset in message.answer:
+        if int(rrset.rdtype) != int(dns.rdatatype.RRSIG):
+            continue
+        for rdata in rrset:
+            if int(rdata.type_covered) == int(covered):
+                return rdata
+    return None
+
+
+def effective_ttl(ttl: int, rrsig: Any, now: int) -> tuple[int, int | None]:
+    """Compute the cache TTL a validator may keep.
+
+    RFC 4035/2181 behaviour: the cache lifetime is the smaller of the received
+    RRset TTL and the signature's remaining validity.  Returns
+    ``(effective_ttl, signature_remaining)``; with no RRSIG the remaining is
+    None and only the RRset TTL applies.
+    """
+    ttl = int(ttl)
+    if rrsig is None:
+        return ttl, None
+    remaining = int(rrsig.expiration) - int(now)
+    return max(0, min(ttl, remaining)), remaining
+
+
 class ProbeService:
     def __init__(
         self,
@@ -102,17 +128,31 @@ class ProbeService:
 
         raw, message, elapsed_ms = self.dns.query(qname, qtype)
         ttl = min((int(rrset.ttl) for rrset in message.answer), default=0)
+        sig = rrsig_of(message, dns.rdatatype.from_text(qtype))
+        sig_remaining = int(sig.expiration) - int(now) if sig is not None else None
+        sig_lifetime = int(sig.expiration) - int(sig.inception) if sig is not None else None
+        eff_ttl, sig_remaining = effective_ttl(ttl, sig, now)
         entry = {
             "kind": kind,
             "qname": qname,
             "qtype": qtype,
             "fetched_at": int(now),
             "ttl": int(ttl),
-            "expires_at": int(now) + int(ttl),
+            "sig_remaining": sig_remaining,
+            "sig_lifetime": sig_lifetime,
+            "effective_ttl": int(eff_ttl),
+            "expires_at": int(now) + int(eff_ttl),
             "wire_size": len(raw),
             "elapsed_ms": round(elapsed_ms, 2),
             "wire_b64": base64.b64encode(raw).decode("ascii"),
         }
+        origin = {
+            "fetched_at": int(now),
+            "ttl": int(ttl),
+            "sig_remaining": sig_remaining,
+            "effective_ttl": int(eff_ttl),
+        }
+        self.cache.record_origin(kind, origin)
         self.cache.put(kind, entry)
         return entry
 
@@ -149,9 +189,10 @@ class ProbeService:
             "a": int(a_entry["wire_size"]),
         }
         size_ok = all(size <= cap for size in sizes.values())
+        stopsign = self._stopsign_ttl_check(auth, {"dnskey": dnskey_entry, "a": a_entry})
 
         result = {
-            "ok": bool(verification["ok"] and size_ok),
+            "ok": bool(verification["ok"] and size_ok and stopsign["ok"]),
             "drill_now": int(now),
             "auth_phase": auth.get("phase"),
             "udp_cap": cap,
@@ -162,9 +203,67 @@ class ProbeService:
             },
             "wire_sizes": sizes,
             "size_ok": size_ok,
+            "stopsign": stopsign,
             "verification": verification,
         }
         return result
+
+    @staticmethod
+    def _stopsign_ttl_check(
+        auth: dict[str, Any], entries: dict[str, dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Enforce the stop-drill floors on every fetched effective TTL.
+
+        Outside a stop window this is a no-op pass (no min-cache floor is in
+        force).  Inside the window each fetch must have produced an effective
+        TTL within ``[min_cache_ttl, original TTL]`` for both buckets.
+        """
+        floor = ProbeService._stopsign_floor(auth)
+        if floor is None:
+            return {"active": False, "ok": True, "floor": None, "items": []}
+        min_cache_ttl, dnskey_ttl, a_ttl = floor
+        original = {"dnskey": dnskey_ttl, "a": a_ttl}
+        items: list[dict[str, Any]] = []
+        ok = True
+        for kind in ("dnskey", "a"):
+            eff = int(entries[kind].get("effective_ttl", entries[kind]["ttl"]))
+            low_ok = eff >= min_cache_ttl
+            high_ok = eff <= original[kind]
+            ok = ok and low_ok and high_ok
+            items.append(
+                {
+                    "kind": kind,
+                    "effective_ttl": eff,
+                    "min": min_cache_ttl,
+                    "max": original[kind],
+                    "ok": low_ok and high_ok,
+                }
+            )
+        return {
+            "active": True,
+            "ok": ok,
+            "floor": min_cache_ttl,
+            "items": items,
+            "detail": (
+                "停签窗口内每次回源的有效 TTL 均需落在 "
+                f"[{min_cache_ttl}, 原 TTL] 区间。"
+            ),
+        }
+
+    @staticmethod
+    def _stopsign_floor(auth: dict[str, Any]) -> tuple[int, int, int] | None:
+        stop = auth.get("stop")
+        if not stop or not stop.get("active"):
+            return None
+        ttl = stop.get("ttl") or {}
+        try:
+            return (
+                int(ttl.get("min_cache_ttl", 0)),
+                int(ttl.get("dnskey", 0)),
+                int(ttl.get("a", 0)),
+            )
+        except (TypeError, ValueError):
+            return None
 
     @staticmethod
     def _force_set(force: str | Iterable[str] | None) -> set[str]:
@@ -180,6 +279,9 @@ class ProbeService:
             "source": source,
             "fetched_at": entry["fetched_at"],
             "ttl": entry["ttl"],
+            "effective_ttl": int(entry.get("effective_ttl", entry["ttl"])),
+            "sig_remaining": entry.get("sig_remaining"),
+            "sig_lifetime": entry.get("sig_lifetime"),
             "expires_at": entry["expires_at"],
             "remaining": int(entry["expires_at"]) - int(now),
             "wire_size": entry["wire_size"],

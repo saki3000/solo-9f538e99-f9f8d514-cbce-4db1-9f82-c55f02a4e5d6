@@ -26,6 +26,11 @@ class AuthState:
         self.state.setdefault("publish_calls", [])
         self.state.setdefault("fault_mode", "none")
         self.state.setdefault("fault_armed_for", None)
+        self.state.setdefault("stop", None)
+        # In-memory drill instrumentation: every online bundle build signs.
+        # A stop drill must serve its pre-signed copies without incrementing
+        # this counter; the self-test compares it across UDP queries.
+        self.sign_calls = 0
         self.save()
 
     def _default(self) -> dict[str, Any]:
@@ -39,6 +44,7 @@ class AuthState:
             "first_effective": {PHASE_ORIGINAL: now},
             "keys": {"ksk": ksk, "zsk_old": old_zsk, "zsk_new": None},
             "plan": None,
+            "stop": None,
             "fault_mode": "none",
             "fault_armed_for": None,
             "publish_calls": [],
@@ -62,6 +68,14 @@ class AuthState:
         for role, key in (s.get("keys") or {}).items():
             if isinstance(key, dict):
                 key.pop("seed_hex", None)
+        # Pre-signed answer bytes stay on the authority; HTTP exposes only the
+        # copy schedule and usage counters.
+        from shared.stopsign import public_stop_view
+
+        s["stop"] = public_stop_view(s.get("stop"), int(s["now"]))
+        # Drill instrumentation for auditing that a stop window performs no
+        # online signing.  In-memory only; resets when the process restarts.
+        s["sign_calls"] = int(self.sign_calls)
         s["trust_anchor"] = {
             "dnskey": _public_dnskey_text(s["keys"]["ksk"]),
             "keytag": _keytag(s["keys"]["ksk"]),

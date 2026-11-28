@@ -68,9 +68,10 @@ function render(r){
   v.innerHTML=`<div class="verdict ${r.ok?"good":"bad"}">${r.ok?"✓ 当前未过期缓存组合验签通过，且应答在限额内":"✗ 验签/限额失败"}</div>`;
   s.innerHTML=`<table>
     <tr><th>权威阶段</th><td>${esc(r.auth_phase)}</td><th>演练时刻</th><td class="mono">${r.drill_now}</td></tr>
-    <tr><th>DNSKEY</th><td><span class="${r.sources.dnskey==='cache'?'cache-hit':'udp'}">${r.sources.dnskey.toUpperCase()}</span>，剩余 ${r.cache.dnskey.remaining}s / TTL ${r.cache.dnskey.ttl}s，${r.wire_sizes.dnskey}B</td>
-        <th>A/RRSIG</th><td><span class="${r.sources.a==='cache'?'cache-hit':'udp'}">${r.sources.a.toUpperCase()}</span>，剩余 ${r.cache.a.remaining}s / TTL ${r.cache.a.ttl}s，${r.wire_sizes.a}B</td></tr>
+    <tr><th>DNSKEY</th><td><span class="${r.sources.dnskey==='cache'?'cache-hit':'udp'}">${r.sources.dnskey.toUpperCase()}</span>，剩余 ${r.cache.dnskey.remaining}s / 收到 TTL ${r.cache.dnskey.ttl}s / 有效 TTL ${r.cache.dnskey.effective_ttl}s / 签名剩余 ${r.cache.dnskey.sig_remaining ?? "—"}s，${r.wire_sizes.dnskey}B</td>
+        <th>A/RRSIG</th><td><span class="${r.sources.a==='cache'?'cache-hit':'udp'}">${r.sources.a.toUpperCase()}</span>，剩余 ${r.cache.a.remaining}s / 收到 TTL ${r.cache.a.ttl}s / 有效 TTL ${r.cache.a.effective_ttl}s / 签名剩余 ${r.cache.a.sig_remaining ?? "—"}s，${r.wire_sizes.a}B</td></tr>
     <tr><th>限额</th><td class="${r.size_ok?'good':'bad'}">${r.size_ok?"限额内":"超限"}：cap=${r.udp_cap}B</td><th>A 记录数</th><td>${r.verification.address_count}</td></tr>
+    ${r.stopsign?.active ? `<tr><th>停签 TTL 校验</th><td colspan=3 class="${r.stopsign.ok?'good':'bad'}">${r.stopsign.ok?"有效 TTL 均 ≥ 下限且 ≤ 原 TTL":"有效 TTL 越界"}：${(r.stopsign.items||[]).map(i=>`${i.kind} ${i.effective_ttl}s∈[${i.min},${i.max}]`).join("；")}</td></tr>` : ""}
     <tr><th>地址</th><td colspan=3 class="mono">${(r.verification.addresses||[]).join(", ")}</td></tr>
   </table>`;
   c.innerHTML=(r.verification.checks||[]).map(x=>`<p class="${x.ok?'good':'bad'}">${x.ok?"✓":"✗"} <b>${esc(x.name)}</b> — ${esc(x.detail)}</p>`).join("");
@@ -85,7 +86,7 @@ async function clearCache(){ await post("/api/cache/clear",{}); await probe({});
 async function loadCache(){
   const c=await (await fetch("/api/cache")).json();
   function one(name,e){ if(!e)return `<tr><th>${name}</th><td class="muted">空</td></tr>`;
-    return `<tr><th>${name}</th><td>fetch=${e.fetched_at}, expire=${e.expires_at}, ttl=${e.ttl}s, size=${e.wire_size}B, q=${esc(e.qname)} ${esc(e.qtype)}</td></tr>`; }
+    return `<tr><th>${name}</th><td>fetch=${e.fetched_at}, expire=${e.expires_at}, 收到 ttl=${e.ttl}s, 有效 ttl=${e.effective_ttl}s, 签名剩余=${e.sig_remaining ?? "—"}s, size=${e.wire_size}B, q=${esc(e.qname)} ${esc(e.qtype)}</td></tr>`; }
   document.getElementById("cache").innerHTML=`<table>${one("DNSKEY",c.dnskey)}${one("A/RRSIG",c.a)}</table>`;
 }
 fetch("/api/anchor").then(r=>r.json()).then(a=>{document.getElementById("anchor").textContent=a.dnskey+"\n"+a.ds_sha256;});

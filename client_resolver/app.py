@@ -33,7 +33,8 @@ def create_app(service: ProbeService | None = None) -> Flask:
     def get_cache() -> Any:
         snap = cache.snapshot()
         # Do not ship raw base64 in the cache table by default.
-        for entry in snap.values():
+        for kind in ("dnskey", "a"):
+            entry = snap.get(kind)
             if entry:
                 entry.pop("wire_b64", None)
         return jsonify(snap)

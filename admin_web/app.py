@@ -53,6 +53,25 @@ def create_app(orchestrator: Orchestrator | None = None) -> Flask:
         status = 200 if result.get("ok") else 400
         return jsonify(result), status
 
+    @app.post("/api/stopsign/check")
+    def stopsign_check() -> Any:
+        try:
+            return jsonify(orch.check_stop_plan(request.get_json(silent=True) or {}))
+        except Exception as exc:
+            return jsonify(feasible=False, errors=[f"{type(exc).__name__}: {exc}"]), 502
+
+    @app.post("/api/stopsign/start")
+    def stopsign_start() -> Any:
+        result = orch.submit_stopsign(request.get_json(silent=True) or {})
+        status = 200 if result.get("ok") else 400
+        return jsonify(result), status
+
+    @app.post("/api/stopsign/end")
+    def stopsign_end() -> Any:
+        result = orch.submit_stopsign_end()
+        status = 200 if result.get("ok") else 409
+        return jsonify(result), status
+
     @app.post("/api/reconcile")
     def reconcile() -> Any:
         return jsonify(orch.reconcile(auto_publish=True))

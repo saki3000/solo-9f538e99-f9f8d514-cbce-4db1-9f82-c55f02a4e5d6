@@ -11,7 +11,11 @@ from flask import Flask, jsonify, request
 from shared.config import (
     DEFAULT_A_TTL,
     DEFAULT_DNSKEY_TTL,
+    DEFAULT_MAX_SIG_LIFETIME,
+    DEFAULT_MIN_CACHE_TTL,
+    DEFAULT_PRESIGNED_LIMIT,
     DEFAULT_RETIRE_SECONDS,
+    DEFAULT_STOP_SECONDS,
     DEFAULT_UDP_CAP,
     NEXT_PHASE,
     PHASE_ORIGINAL,
@@ -19,7 +23,13 @@ from shared.config import (
 )
 from shared.dnssec import ds_sha256_text, generate_key
 from shared.schedule import initial_timing_check
-from shared.zone_builder import all_phase_sizes
+from shared.stopsign import (
+    build_stop_plan,
+    compute_stop_budget,
+    public_stop_view,
+    stop_is_active,
+)
+from shared.zone_builder import all_phase_sizes, build_phase_bundle
 
 from .state import AuthState
 
@@ -44,6 +54,21 @@ def _candidate_keys(state: AuthState) -> dict[str, dict]:
 
 
 def evaluate_parameters(body: dict[str, Any], state: AuthState) -> dict[str, Any]:
+    snapshot = state.snapshot()
+    if stop_is_active(snapshot.get("stop"), int(snapshot["now"])):
+        return {
+            "feasible": False,
+            "errors": [
+                "停签窗口正在生效，签名服务不可用：不做在线签名，也不能开始换钥或重置。"
+            ],
+            "dnskey_ttl": None,
+            "a_ttl": None,
+            "udp_cap": None,
+            "retire_seconds": None,
+            "timing": None,
+            "sizes": {},
+            "max_size": 0,
+        }
     dnskey_ttl = _int_field(body, "dnskey_ttl", DEFAULT_DNSKEY_TTL)
     a_ttl = _int_field(body, "a_ttl", DEFAULT_A_TTL)
     udp_cap = _int_field(body, "udp_cap", DEFAULT_UDP_CAP)
@@ -125,6 +150,60 @@ def _drop_response_like_lost_receipt() -> None:
     raise ConnectionAbortedError("simulated receipt loss after authoritative commit")
 
 
+def evaluate_stop_parameters(body: dict[str, Any], state: AuthState) -> dict[str, Any]:
+    """Validate a stop-signing budget against the original zone parameters.
+
+    Never modifies state, so a failed budget leaves the original zone answering
+    exactly as before.
+    """
+    stop_seconds = _int_field(body, "stop_seconds", DEFAULT_STOP_SECONDS)
+    max_sig_lifetime = _int_field(body, "max_sig_lifetime", DEFAULT_MAX_SIG_LIFETIME)
+    presigned_limit = _int_field(body, "presigned_limit", DEFAULT_PRESIGNED_LIMIT)
+    min_cache_ttl = _int_field(body, "min_cache_ttl", DEFAULT_MIN_CACHE_TTL)
+
+    s = state.snapshot()
+    plan = s.get("plan") or {}
+    dnskey_ttl = int(plan.get("dnskey_ttl", DEFAULT_DNSKEY_TTL))
+    a_ttl = int(plan.get("a_ttl", DEFAULT_A_TTL))
+
+    budget = compute_stop_budget(
+        stop_seconds=stop_seconds,
+        max_sig_lifetime=max_sig_lifetime,
+        presigned_limit=presigned_limit,
+        min_cache_ttl=min_cache_ttl,
+        dnskey_ttl=dnskey_ttl,
+        a_ttl=a_ttl,
+    )
+    # Measure both original-phase DNSKEY/A answers at the actual TTLs so the
+    # operator sees whether the window can stay inside the UDP cap.  During an
+    # active stop window this preview would run online signing, so skip it.
+    sizes = {}
+    bundle = None
+    if not stop_is_active(s.get("stop"), int(s["now"])):
+        bundle = build_phase_bundle(
+            PHASE_ORIGINAL,
+            dnskey_ttl=dnskey_ttl,
+            a_ttl=a_ttl,
+            keys=s["keys"],
+            sign_time=int(s["now"]),
+        )
+        sizes = {"dnskey": bundle.dnskey_size, "a": bundle.a_size}
+    budget.update(
+        phase=s["phase"],
+        original_phase=s["phase"] == PHASE_ORIGINAL,
+        sizes=sizes,
+        udp_cap=int(plan.get("udp_cap", DEFAULT_UDP_CAP)),
+        active_stop=public_stop_view(s.get("stop"), int(s["now"])),
+    )
+    if not budget["original_phase"]:
+        budget["feasible"] = False
+        budget["errors"] = list(budget.get("errors") or []) + [
+            f"当前权威阶段为 {s['phase']}，停签演练只支持原始阶段。"
+        ]
+        budget["reason"] = "；".join(budget["errors"])
+    return budget
+
+
 def create_app(state: AuthState | None = None) -> Flask:
     app = Flask(__name__)
     app.config["JSON_AS_ASCII"] = False
@@ -174,6 +253,14 @@ def create_app(state: AuthState | None = None) -> Flask:
     @app.get("/sizes")
     def sizes() -> Any:
         s = auth_state.snapshot()
+        if stop_is_active(s.get("stop"), int(s["now"])):
+            return (
+                jsonify(
+                    ok=False,
+                    error="停签窗口内不做在线签名，无法重新计算各阶段报文大小。",
+                ),
+                409,
+            )
         plan = s.get("plan") or {}
         result = all_phase_sizes(
             dnskey_ttl=int(plan.get("dnskey_ttl", DEFAULT_DNSKEY_TTL)),
@@ -269,6 +356,93 @@ def create_app(state: AuthState | None = None) -> Flask:
             _drop_response_like_lost_receipt()
         return jsonify(ok=True, phase="prepublished", state=auth_state.public_snapshot())
 
+    @app.post("/stopsign/check")
+    def stopsign_check() -> Any:
+        body = request.get_json(silent=True) or {}
+        try:
+            result = evaluate_stop_parameters(body, auth_state)
+        except ValueError as exc:
+            return jsonify(feasible=False, errors=[str(exc)]), 400
+        return jsonify(result)
+
+    @app.post("/stopsign/start")
+    def stopsign_start() -> Any:
+        body = request.get_json(silent=True) or {}
+        try:
+            budget = evaluate_stop_parameters(body, auth_state)
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        if not budget["feasible"]:
+            return jsonify(ok=False, error=budget["reason"], evaluation=budget), 400
+
+        # Pre-sign outside the state lock: Ed25519 work is quick, but the
+        # query path must not block behind it.
+        with auth_state.lock:
+            s = auth_state.state
+            if s["phase"] != PHASE_ORIGINAL or s.get("plan"):
+                return jsonify(ok=False, error="换钥计划已存在；停签演练只支持原始阶段"), 409
+            if s.get("stop"):
+                return jsonify(ok=False, error="停签演练已存在；请先结束或重置"), 409
+            t0 = int(s["now"])
+            keys = s["keys"]
+            dnskey_ttl = int((s.get("plan") or {}).get("dnskey_ttl", DEFAULT_DNSKEY_TTL))
+            a_ttl = int((s.get("plan") or {}).get("a_ttl", DEFAULT_A_TTL))
+
+        stop = build_stop_plan(
+            t0=t0,
+            budget=budget,
+            keys=keys,
+            dnskey_ttl=dnskey_ttl,
+            a_ttl=a_ttl,
+        )
+        max_copy = max(
+            max(int(c["dnskey_size"]), int(c["a_size"])) for c in stop["copies"]
+        )
+        if max_copy > int(budget["udp_cap"]):
+            return (
+                jsonify(
+                    ok=False,
+                    error=(
+                        f"预签应答最大 {max_copy}B 超过完整 UDP 上限 "
+                        f"{budget['udp_cap']}B；原区保持不变。"
+                    ),
+                    evaluation=budget,
+                ),
+                400,
+            )
+
+        with auth_state.lock:
+            s = auth_state.state
+            if s.get("stop") or s["phase"] != PHASE_ORIGINAL or s.get("plan"):
+                return jsonify(ok=False, error="停签演练已被并发创建或阶段已变化"), 409
+            s["stop"] = stop
+            auth_state.save()
+            view = public_stop_view(stop, int(s["now"]))
+        return jsonify(ok=True, stop=view, state=auth_state.public_snapshot())
+
+    @app.post("/stopsign/end")
+    def stopsign_end() -> Any:
+        with auth_state.lock:
+            s = auth_state.state
+            stop = s.get("stop")
+            if not stop:
+                return jsonify(ok=False, error="当前没有停签演练"), 404
+            now = int(s["now"])
+            if now < int(stop["window_end"]):
+                return (
+                    jsonify(
+                        ok=False,
+                        error=(
+                            f"停签窗口未结束：还需要 {int(stop['window_end']) - now}s，"
+                            "结束后才能恢复在线签名。"
+                        ),
+                    ),
+                    409,
+                )
+            s["stop"] = None
+            auth_state.save()
+            return jsonify(ok=True, state=auth_state.public_snapshot())
+
     @app.post("/publish")
     def publish() -> Any:
         body = request.get_json(silent=True) or {}
@@ -361,6 +535,15 @@ def create_app(state: AuthState | None = None) -> Flask:
 
     @app.post("/reset")
     def reset() -> Any:
+        s = auth_state.snapshot()
+        if stop_is_active(s.get("stop"), int(s["now"])):
+            return (
+                jsonify(
+                    ok=False,
+                    error="停签窗口正在生效，禁止重置；请等窗口结束并 /stopsign/end 后再重置。",
+                ),
+                409,
+            )
         auth_state.reset()
         return jsonify(ok=True, state=auth_state.public_snapshot())
 

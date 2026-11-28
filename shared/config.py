@@ -54,6 +54,14 @@ DEFAULT_A_TTL = int(os.environ.get("DEFAULT_A_TTL", "15"))
 DEFAULT_UDP_CAP = int(os.environ.get("DEFAULT_UDP_CAP", "512"))
 DEFAULT_RETIRE_SECONDS = int(os.environ.get("DEFAULT_RETIRE_SECONDS", "180"))
 
+# "Stop signing" drill (signing service maintenance).  Pre-generated RRSIG
+# copies must cover the whole maintenance window while the authority keeps
+# answering DNSKEY/A over UDP without any online signing.
+DEFAULT_STOP_SECONDS = int(os.environ.get("DEFAULT_STOP_SECONDS", "45"))
+DEFAULT_MAX_SIG_LIFETIME = int(os.environ.get("DEFAULT_MAX_SIG_LIFETIME", "20"))
+DEFAULT_PRESIGNED_LIMIT = int(os.environ.get("DEFAULT_PRESIGNED_LIMIT", "4"))
+DEFAULT_MIN_CACHE_TTL = int(os.environ.get("DEFAULT_MIN_CACHE_TTL", "5"))
+
 AUTH_HTTP_URL = os.environ.get("AUTH_HTTP_URL", "http://127.0.0.1:8081")
 DNS_SERVER = os.environ.get("DNS_SERVER", "127.0.0.1")
 DNS_PORT = int(os.environ.get("DNS_PORT", "5353"))
